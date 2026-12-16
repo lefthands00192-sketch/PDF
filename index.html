@@ -256,6 +256,8 @@ input[type=checkbox],input[type=radio]{accent-color:var(--accent);width:16px;hei
 #stage .sheet h3{font-size:15px;margin:0 0 8px;font-family:"Malgun Gothic",sans-serif}
 #stage .sheet table{border-collapse:collapse;font-size:12px;font-family:"Malgun Gothic","맑은 고딕",sans-serif;background:#fff}
 #stage .sheet td,#stage .sheet th{border:1px solid #9aa3ad;padding:3px 6px;max-width:340px;white-space:pre-wrap;vertical-align:top;color:#000}
+#stage .sheet table.xl td{border:none;padding:0 3px;max-width:none;overflow:visible;line-height:1.2}
+#stage .sheet table.xl.grid td{border:1px solid #c8c8c8}
 #stage .txt{background:#fff;color:#000;font-family:"Malgun Gothic","맑은 고딕",sans-serif;font-size:13px;line-height:1.7;white-space:pre-wrap;word-break:break-all}
 
 /* 출처 표시: 항상 화면 맨 아래 */
@@ -1480,6 +1482,7 @@ async function buildDisplayList(root) {
       if (el instanceof SVGSVGElement) {                    // SVG 도형은 그림으로 바꿔서 그림
         const c = el.cloneNode(true);
         c.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+        c.removeAttribute('style');                         // 화면 배치용 위치값이 그림 안에도 적용되지 않게
         c.setAttribute('width', box.w); c.setAttribute('height', box.h);
         const src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(new XMLSerializer().serializeToString(c));
         const o = { t: 'img', ...box, a, im: null };
@@ -1530,8 +1533,8 @@ async function paintDom(el, y, h, scale) {
 }
 
 // 요소의 일부(세로 y부터 h만큼)를 찍기: 되면 html2canvas, 막히면 직접 그리기
-async function snap(el, y, h, scale) {
-  if (!H2C_OK) return paintDom(el, y, h, scale);
+async function snap(el, y, h, scale, painter) {
+  if (!H2C_OK || painter) return paintDom(el, y, h, scale);   // PPT는 직접 그리기가 더 정확함
   return html2canvas(el, {
     x: 0, y, width: el.scrollWidth, height: Math.ceil(h), scale,
     backgroundColor: '#ffffff', logging: false, useCORS: true,
@@ -1573,7 +1576,7 @@ async function captureToPages(el, cfg) {
     let end = Math.min(y + contentH, cfg.bottom);
     if (!chunk || y < chunk.top || end > chunk.bottom + 0.01) {
       const h = Math.min(maxChunk, cfg.bottom - y);
-      chunk = { top: y, bottom: y + h, canvas: await snap(el, y, h, sc) };
+      chunk = { top: y, bottom: y + h, canvas: await snap(el, y, h, sc, cfg.painter) };
     }
     if (end < cfg.bottom - 0.5) {
       if (cfg.breaks) {                              // 표: 줄 경계에서 자르기
@@ -1603,6 +1606,62 @@ function freshStage() {
   return box;
 }
 
+/* ---------- 워드: 번호·글머리 기호를 실제 글자로 바꾸기 ----------
+   docx-preview는 번호를 CSS 덧붙임 글자(::before, 카운터)로 그리는데,
+   글머리 기호가 Symbol 글꼴의 특수 문자라 빈칸이 되고, 직접 그리기 방식은 덧붙임 글자를 못 읽음
+   → 번호를 직접 세어서 문단 앞에 진짜 글자로 넣음 */
+function materializeNumbering(box) {
+  const SYM = { '': '•', '': '▪', '': '➢', '': '❖', '': '✓', '': '□', '': '■', '': '❑', '': '➔', '·': '•' };
+  const counters = {};
+  const roman = (n, up) => { const v = [[1000, 'm'], [900, 'cm'], [500, 'd'], [400, 'cd'], [100, 'c'], [90, 'xc'], [50, 'l'], [40, 'xl'], [10, 'x'], [9, 'ix'], [5, 'v'], [4, 'iv'], [1, 'i']]; let s = ''; for (const [k, r] of v) while (n >= k) { s += r; n -= k; } return up ? s.toUpperCase() : s; };
+  const fmt = (n, style) => {
+    switch (style) {
+      case 'lower-alpha': case 'lower-latin': return String.fromCharCode(96 + ((n - 1) % 26) + 1);
+      case 'upper-alpha': case 'upper-latin': return String.fromCharCode(64 + ((n - 1) % 26) + 1);
+      case 'lower-roman': return roman(n, false);
+      case 'upper-roman': return roman(n, true);
+      case 'decimal-leading-zero': return String(n).padStart(2, '0');
+      case 'hangul': return '가나다라마바사아자차카타파하'[(n - 1) % 14];
+      case 'hangul-consonant': return 'ㄱㄴㄷㄹㅁㅂㅅㅇㅈㅊㅋㅌㅍㅎ'[(n - 1) % 14];
+      case 'circled-decimal': return String.fromCharCode(0x2460 + n - 1);
+      default: return String(n);
+    }
+  };
+  // "a"counter(x, decimal)"." 같은 CSS 글자를 실제 글자로
+  const evalContent = c => {
+    let out = '';
+    const re = /"((?:[^"\\]|\\.)*)"|counters?\(\s*([\w-]+)\s*(?:,\s*"[^"]*")?\s*(?:,\s*([\w-]+))?\s*\)/g; let m;
+    while ((m = re.exec(c))) {
+      if (m[1] != null) out += m[1].replace(/\\([0-9a-fA-F]{1,6})\s?/g, (_, h) => String.fromCodePoint(parseInt(h, 16))).replace(/\\(.)/g, '$1');
+      else out += fmt(counters[m[2]] || 0, m[3] || 'decimal');
+    }
+    return out;
+  };
+  const parseCnt = (v, def) => { const r = []; if (!v || v === 'none') return r; const t = v.split(/\s+/); for (let i = 0; i < t.length; i++) { const name = t[i]; let n = def; if (i + 1 < t.length && /^-?\d+$/.test(t[i + 1])) { n = +t[++i]; } r.push([name, n]); } return r; };
+  const style = document.createElement('style');
+  style.textContent = '.nb-done::before{content:none!important;display:none!important}';
+  box.appendChild(style);
+  for (const p of box.querySelectorAll('p')) {
+    const cs = getComputedStyle(p), bs = getComputedStyle(p, '::before');
+    parseCnt(cs.counterReset, 0).forEach(([k, n]) => counters[k] = n);
+    parseCnt(bs.counterReset, 0).forEach(([k, n]) => counters[k] = n);
+    parseCnt(cs.counterIncrement, 1).forEach(([k, n]) => counters[k] = (counters[k] || 0) + n);
+    parseCnt(bs.counterIncrement, 1).forEach(([k, n]) => counters[k] = (counters[k] || 0) + n);
+    if (!bs.content || bs.content === 'none' || bs.content === 'normal') continue;
+    let txt = evalContent(bs.content);
+    txt = [...txt].map(ch => SYM[ch] || ch).join('').replace(/[-]/g, '•');
+    const visible = txt.replace(/\s/g, '');
+    if (!visible && /bullet/i.test(p.className)) txt = '•' + txt;   // 기호가 비어 있으면 •
+    if (!txt.replace(/\s/g, '')) continue;
+    const sp = document.createElement('span');
+    sp.textContent = txt.replace(/\t/g, '').trimEnd();
+    const ind = -(parseFloat(cs.textIndent) || 0);
+    Object.assign(sp.style, { display: 'inline-block', minWidth: (ind > 0 ? ind : 18) + 'px', fontFamily: /symbol|wingdings/i.test(bs.fontFamily) ? 'inherit' : bs.fontFamily, fontSize: bs.fontSize, fontWeight: bs.fontWeight, color: bs.color, whiteSpace: 'pre' });
+    p.classList.add('nb-done');
+    p.insertBefore(sp, p.firstChild);
+  }
+}
+
 /* ---------- 워드(docx) ---------- */
 async function docxToPages(file, o) {
   await need('jszip', 'docx', 'h2c');
@@ -1612,6 +1671,7 @@ async function docxToPages(file, o) {
     breakPages: true, ignoreLastRenderedPageBreak: false,      // 워드가 저장해 둔 쪽 나눔 위치를 따름
     experimental: true, renderHeaders: true, renderFooters: true, useBase64URL: true,
   });
+  materializeNumbering(box);                                  // 번호·글머리 기호를 진짜 글자로
   await document.fonts.ready; await sleep(50);
   const pages = [];
   for (const sec of box.querySelectorAll('section.docx')) {
@@ -1631,22 +1691,145 @@ async function docxToPages(file, o) {
   return pages;
 }
 
+/* ---------- 엑셀(xlsx): 셀 서식까지 읽어서 표 만들기 ----------
+   무료판 SheetJS는 값만 읽고 서식(배경색·굵게·정렬·테두리·열 너비)은 못 읽으므로,
+   엑셀 파일 안의 서식 정보(styles.xml)를 직접 읽어서 칸마다 적용함 */
+async function xlsxStyledSheets(buf, wb) {
+  const zip = await JSZip.loadAsync(buf);
+  const txt = async p => { const f = zip.file(p); return f ? await f.async('text') : ''; };
+  const dom = s => new DOMParser().parseFromString(s, 'application/xml');
+  const kids = (el, n) => el ? [...el.children].filter(c => c.localName === n) : [];
+  const kid = (el, n) => kids(el, n)[0] || null;
+  // 테마 색 (엑셀 순서: 0 밝은1, 1 어두운1, 2 밝은2, 3 어두운2, 4~9 강조1~6)
+  const th = await txt('xl/theme/theme1.xml');
+  const order = ['lt1', 'dk1', 'lt2', 'dk2', 'accent1', 'accent2', 'accent3', 'accent4', 'accent5', 'accent6', 'hlink', 'folHlink'];
+  const theme = order.map(n => { const m = th.match(new RegExp(`<a:${n}>[\\s\\S]*?(?:srgbClr val="([0-9A-Fa-f]{6})"|lastClr="([0-9A-Fa-f]{6})")`)); return m ? (m[1] || m[2]) : null; });
+  if (!theme[0]) { theme[0] = 'FFFFFF'; theme[1] = '000000'; }
+  const IDX = ['000000', 'FFFFFF', 'FF0000', '00FF00', '0000FF', 'FFFF00', 'FF00FF', '00FFFF', '000000', 'FFFFFF', 'FF0000', '00FF00', '0000FF', 'FFFF00', 'FF00FF', '00FFFF', '800000', '008000', '000080', '808000', '800080', '008080', 'C0C0C0', '808080', '9999FF', '993366', 'FFFFCC', 'CCFFFF', '660066', 'FF8080', '0066CC', 'CCCCFF', '000080', 'FF00FF', 'FFFF00', '00FFFF', '800080', '800000', '008080', '0000FF', '00CCFF', 'CCFFFF', 'CCFFCC', 'FFFF99', '99CCFF', 'FF99CC', 'CC99FF', 'FFCC99', '3366FF', '33CCCC', '99CC00', 'FFCC00', 'FF9900', 'FF6600', '666699', '969696', '003366', '339966', '003300', '333300', '993300', '993366', '333399', '333333'];
+  // 색 + 밝기 조정(tint)
+  const color = el => {
+    if (!el) return null;
+    let hex = null;
+    if (el.getAttribute('rgb')) hex = el.getAttribute('rgb').slice(-6);
+    else if (el.getAttribute('theme') != null) hex = theme[+el.getAttribute('theme')];
+    else if (el.getAttribute('indexed') != null) { const i = +el.getAttribute('indexed'); if (i === 64 || i === 65) return null; hex = IDX[i]; }
+    if (!hex) return null;
+    const t = +(el.getAttribute('tint') || 0);
+    let [r, g, b] = [0, 2, 4].map(i => parseInt(hex.slice(i, i + 2), 16));
+    if (t) [r, g, b] = [r, g, b].map(v => Math.round(t < 0 ? v * (1 + t) : v + (255 - v) * t));
+    return `rgb(${r},${g},${b})`;
+  };
+  const st = dom(await txt('xl/styles.xml'));
+  const fonts = kids(kid(st.documentElement, 'fonts'), 'font').map(f => ({
+    b: !!kid(f, 'b') && kid(f, 'b').getAttribute('val') !== '0', i: !!kid(f, 'i') && kid(f, 'i').getAttribute('val') !== '0',
+    u: !!kid(f, 'u'), sz: kid(f, 'sz') ? +kid(f, 'sz').getAttribute('val') : 11, color: color(kid(f, 'color')), name: kid(f, 'name') ? kid(f, 'name').getAttribute('val') : null,
+  }));
+  const fills = kids(kid(st.documentElement, 'fills'), 'fill').map(f => { const p = kid(f, 'patternFill'); return p && p.getAttribute('patternType') && p.getAttribute('patternType') !== 'none' ? color(kid(p, 'fgColor')) || color(kid(p, 'bgColor')) : null; });
+  const bw = { thin: '1px solid', hair: '1px solid', medium: '2px solid', thick: '3px solid', dashed: '1px dashed', dotted: '1px dotted', double: '3px double', mediumDashed: '2px dashed', dashDot: '1px dashed', mediumDashDot: '2px dashed', dashDotDot: '1px dotted', slantDashDot: '2px dashed' };
+  const borders = kids(kid(st.documentElement, 'borders'), 'border').map(b => {
+    const o = {};
+    for (const side of ['left', 'right', 'top', 'bottom']) { const e = kid(b, side); const s = e && e.getAttribute('style'); if (s && bw[s]) o[side] = `${bw[s]} ${color(kid(e, 'color')) || '#000'}`; }
+    return o;
+  });
+  const xfs = kids(kid(st.documentElement, 'cellXfs'), 'xf').map(x => { const a = kid(x, 'alignment'); return { font: +(x.getAttribute('fontId') || 0), fill: +(x.getAttribute('fillId') || 0), border: +(x.getAttribute('borderId') || 0), h: a && a.getAttribute('horizontal'), v: a && a.getAttribute('vertical'), wrap: a && a.getAttribute('wrapText') === '1', indent: a && +a.getAttribute('indent') }; });
+  const def = fonts[0] || { sz: 11 };
+  // 시트 이름 → 파일 경로
+  const wbx = await txt('xl/workbook.xml'), wrel = await txt('xl/_rels/workbook.xml.rels');
+  const sheets = [...wbx.matchAll(/<sheet\b[^>]*name="([^"]*)"[^>]*r:id="([^"]+)"[^>]*\/?>/g)].map(m => {
+    const r = wrel.match(new RegExp(`<Relationship[^>]*Id="${m[2]}"[^>]*Target="([^"]+)"`)) || wrel.match(new RegExp(`<Relationship[^>]*Target="([^"]+)"[^>]*Id="${m[2]}"`));
+    const t = r ? r[1] : ''; return { name: m[1].replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"'), path: t.startsWith('/') ? t.slice(1) : 'xl/' + t.replace(/^\.\//, ''), hidden: /state="(hidden|veryHidden)"/.test(m[0]) };
+  });
+  const out = [];
+  for (const sh of sheets) {
+    if (sh.hidden) continue;
+    const ws = wb.Sheets[sh.name]; if (!ws || !ws['!ref']) continue;
+    const xml = await txt(sh.path); if (!xml) continue;
+    // 칸마다 서식 번호 (s="N")
+    const sIdx = {};
+    for (const m of xml.matchAll(/<c r="([A-Z]+\d+)"([^>]*?)\/?>/g)) { const s = m[2].match(/\ss="(\d+)"/); if (s) sIdx[m[1]] = +s[1]; }
+    // 행 높이·숨김, 열 너비·숨김, 행의 기본 서식
+    const rowInfo = {};
+    for (const m of xml.matchAll(/<row\b([^>]*)>/g)) { const a = m[1], r = +(a.match(/\sr="(\d+)"/) || [])[1]; if (!r) continue; rowInfo[r] = { ht: a.match(/\sht="([\d.]+)"/) && +a.match(/\sht="([\d.]+)"/)[1], hidden: /\shidden="(1|true)"/.test(a), s: /customFormat="1"/.test(a) && a.match(/\ss="(\d+)"/) ? +a.match(/\ss="(\d+)"/)[1] : null }; }
+    const colW = {}, colHidden = {}, colS = {};
+    const dcw = xml.match(/<sheetFormatPr[^>]*defaultColWidth="([\d.]+)"/), baseW = dcw ? +dcw[1] : 8.43;
+    for (const m of xml.matchAll(/<col\b([^>]*)\/>/g)) {
+      const a = m[1], mn = +a.match(/min="(\d+)"/)[1], mx = +a.match(/max="(\d+)"/)[1], w = a.match(/width="([\d.]+)"/), s = a.match(/\ss="(\d+)"/);
+      for (let c = mn; c <= Math.min(mx, mn + 300); c++) { if (w) colW[c] = +w[1]; if (/hidden="(1|true)"/.test(a)) colHidden[c] = true; if (s) colS[c] = +s[1]; }
+    }
+    const dht = xml.match(/<sheetFormatPr[^>]*defaultRowHeight="([\d.]+)"/), baseH = dht ? +dht[1] : 15;
+    const grid = /<printOptions[^>]*gridLines="(1|true)"/.test(xml);
+    const land = /<pageSetup[^>]*orientation="landscape"/.test(xml);
+    // 인쇄 영역이 정해져 있으면 그 범위만
+    let range = XLSX.utils.decode_range(ws['!ref']);
+    const pa = wbx.match(new RegExp(`<definedName[^>]*name="_xlnm.Print_Area"[^>]*>'?${sh.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}'?!([^<]+)<`));
+    if (pa) { try { range = XLSX.utils.decode_range(pa[1].split(',')[0].replace(/\$/g, '')); } catch (e) { } }
+    const merges = (ws['!merges'] || []);
+    const covered = new Set(), span = {};
+    merges.forEach(m => { span[`${m.s.r},${m.s.c}`] = m; for (let r = m.s.r; r <= m.e.r; r++) for (let c = m.s.c; c <= m.e.c; c++) if (r !== m.s.r || c !== m.s.c) covered.add(`${r},${c}`); });
+    const px = w => Math.round(w * 7 + 5);                          // 엑셀 열 너비(글자 수) → 화면 px
+    const esc = t => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    let html = `<table class="xl${grid ? ' grid' : ''}" style="border-collapse:collapse;table-layout:fixed;font-family:${def.name ? `'${def.name}',` : ''}'Malgun Gothic',sans-serif;font-size:${def.sz}pt"><colgroup>`;
+    let totalW = 0;
+    for (let c = range.s.c; c <= range.e.c; c++) { if (colHidden[c + 1]) continue; const w = px(colW[c + 1] ?? baseW); totalW += w; html += `<col style="width:${w}px">`; }
+    html += '</colgroup>';
+    for (let r = range.s.r; r <= range.e.r; r++) {
+      const ri = rowInfo[r + 1] || {};
+      if (ri.hidden) continue;
+      html += `<tr style="height:${Math.round((ri.ht || baseH) * 96 / 72)}px">`;
+      for (let c = range.s.c; c <= range.e.c; c++) {
+        if (colHidden[c + 1] || covered.has(`${r},${c}`)) continue;
+        const addr = XLSX.utils.encode_cell({ r, c }), cell = ws[addr];
+        const x = xfs[sIdx[addr] ?? ri.s ?? colS[c + 1] ?? 0] || xfs[0] || {};
+        const f = fonts[x.font] || def, fill = fills[x.fill], bd = borders[x.border] || {};
+        const css = [];
+        if (fill) css.push(`background:${fill}`);
+        if (f.b) css.push('font-weight:bold'); if (f.i) css.push('font-style:italic'); if (f.u) css.push('text-decoration:underline');
+        if (f.sz !== def.sz) css.push(`font-size:${f.sz}pt`);
+        if (f.color) css.push(`color:${f.color}`);
+        const isNum = cell && (cell.t === 'n' || cell.t === 'd');
+        const h = x.h && x.h !== 'general' ? ({ centerContinuous: 'center', distributed: 'justify', fill: 'left' }[x.h] || x.h) : (isNum ? 'right' : cell && cell.t === 'b' ? 'center' : 'left');
+        css.push(`text-align:${h}`);
+        css.push(`vertical-align:${x.v === 'center' ? 'middle' : x.v === 'top' ? 'top' : 'bottom'}`);
+        css.push(x.wrap ? 'white-space:pre-wrap;word-break:keep-all' : 'white-space:nowrap');
+        for (const side of ['left', 'right', 'top', 'bottom']) if (bd[side]) css.push(`border-${side}:${bd[side]}`);
+        if (x.indent) css.push(`padding-left:${4 + x.indent * 9}px`);
+        const m = span[`${r},${c}`];
+        let attrs = '';
+        if (m) {                                                    // 합친 칸: 오른쪽·아래 끝 칸의 테두리도 가져옴
+          const rs = m.e.r - m.s.r + 1, cs = m.e.c - m.s.c + 1;
+          attrs = `${rs > 1 ? ` rowspan="${rs}"` : ''}${cs > 1 ? ` colspan="${cs}"` : ''}`;
+          const last = xfs[sIdx[XLSX.utils.encode_cell({ r: m.e.r, c: m.e.c })]] || null;
+          if (last) { const lb = borders[last.border] || {}; if (lb.right && !bd.right) css.push(`border-right:${lb.right}`); if (lb.bottom && !bd.bottom) css.push(`border-bottom:${lb.bottom}`); }
+        }
+        const v = cell ? (cell.w != null ? cell.w : cell.v != null ? String(cell.v) : '') : '';
+        html += `<td${attrs} style="${css.join(';')}">${esc(v)}</td>`;
+      }
+      html += '</tr>';
+    }
+    html += '</table>';
+    out.push({ name: sh.name, html, land, width: totalW });
+  }
+  return out;
+}
+
 /* ---------- 엑셀(xlsx·xls·csv) ---------- */
 async function sheetToPages(file, o) {
-  await need('xlsx', 'h2c');
-  const wb = XLSX.read(await file.arrayBuffer(), { type: 'array', cellDates: true, codepage: 949 });
+  await need('xlsx', 'jszip', 'h2c');
+  const buf = await file.arrayBuffer();
+  const wb = XLSX.read(buf, { type: 'array', cellDates: true, codepage: 949 });
+  // xlsx는 서식까지 읽어서, 그 밖(xls·csv 등)은 값만으로 표 만들기
+  let sheets = null;
+  if (/^(xlsx|xlsm)$/.test(extOf(file.name))) { try { sheets = await xlsxStyledSheets(buf, wb); } catch (e) { console.warn('서식 읽기 실패', e); sheets = null; } }
+  if (!sheets) sheets = wb.SheetNames.filter(n => wb.Sheets[n] && wb.Sheets[n]['!ref']).map(n => ({ name: n, html: XLSX.utils.sheet_to_html(wb.Sheets[n], { header: '', footer: '' }), plain: true }));
   const pages = [];
-  for (const name of wb.SheetNames) {
-    const ws = wb.Sheets[name];
-    if (!ws || !ws['!ref']) continue;                  // 빈 시트는 건너뜀
+  for (const sh of sheets) {
     const box = freshStage();
     box.className = 'sheet';
-    const html = XLSX.utils.sheet_to_html(ws, { header: '', footer: '' });
-    box.innerHTML = '<h3></h3>' + html;
-    $('h3', box).textContent = name;
+    box.innerHTML = sh.html;
     await document.fonts.ready;
     const W = box.scrollWidth, H = box.scrollHeight;
-    const paper = paperSize(o.paper === 'orig' ? 'auto' : o.paper, W > (A4.w - 2 * o.margin) / 0.75 * 1.1);
+    // 용지 방향: 엑셀에 가로 인쇄가 정해져 있거나 표가 넓으면 가로
+    const paper = paperSize(o.paper === 'orig' ? 'auto' : o.paper, sh.land || W > (A4.w - 2 * o.margin) / 0.75 * 1.1);
     const k = Math.min(0.75, (paper.w - 2 * o.margin) / W);           // 넓은 표는 줄여서 맞춤
     const top0 = box.getBoundingClientRect().top;
     const breaks = [...box.querySelectorAll('tr')].map(tr => tr.getBoundingClientRect().bottom - top0);
@@ -1661,8 +1844,573 @@ async function sheetToPages(file, o) {
 }
 
 /* ---------- 파워포인트(pptx) ---------- */
+// 선·화살표 그림은 칸(높이 1픽셀 등) 밖으로 삐져나오게 그려져 있는데, 그림으로 찍을 때는 칸에서 잘림
+// → 칸을 사방으로 넓히고 내용을 그만큼 옮겨서, 굵은 선과 화살표 머리가 잘리지 않게 함
+function unclipSvgs(root) {
+  const NS = 'http://www.w3.org/2000/svg', P = 30;
+  root.querySelectorAll('svg').forEach(svg => {
+    if (getComputedStyle(svg).overflow !== 'visible' || svg._unclipped || svg.hasAttribute('viewBox')) return;   // 이미 범위가 정해진 그림은 그대로
+    const W = svg.clientWidth || svg.getBoundingClientRect().width, H = svg.clientHeight || svg.getBoundingClientRect().height;
+    // 그림 자체에 걸린 뒤집기·회전(CSS)은 안쪽 그룹으로 옮김 → 그림으로 찍어도 방향이 맞게
+    const tf = getComputedStyle(svg).transform;
+    if (tf && tf !== 'none') {
+      const g = document.createElementNS(NS, 'g'), m = new DOMMatrix(tf), cx = W / 2, cy = H / 2;
+      g.setAttribute('transform', `translate(${cx + m.e},${cy + m.f}) matrix(${m.a},${m.b},${m.c},${m.d},0,0) translate(${-cx},${-cy})`);
+      [...svg.childNodes].forEach(n => { if (n.nodeName !== 'defs') g.appendChild(n); });
+      svg.appendChild(g);
+      svg.style.transform = 'none';
+    }
+    // 보이는 범위(viewBox)를 사방으로 P만큼 넓히고, 그림 칸도 같은 만큼 넓혀서 위치는 그대로
+    svg.setAttribute('viewBox', `${-P} ${-P} ${W + P * 2} ${H + P * 2}`);
+    svg.setAttribute('width', W + P * 2); svg.setAttribute('height', H + P * 2);
+    svg.style.width = (W + P * 2) + 'px'; svg.style.height = (H + P * 2) + 'px';
+    svg.style.left = ((parseFloat(svg.style.left) || 0) - P) + 'px'; svg.style.top = ((parseFloat(svg.style.top) || 0) - P) + 'px';
+    svg._unclipped = true;
+  });
+}
 // PPT 안의 부품 목록([Content_Types].xml)에 실제로 없는 파일이 적혀 있으면 지움
 // (pptxgenjs 등으로 만든 파일에서 흔함 — 파워포인트는 넘어가지만 미리보기 도구는 멈춤)
+/* ---------- PPT 그래프를 원본 설정대로 그림으로 바꾸기 ----------
+   미리보기 도구는 그래프 설정(부드러운 곡선·격자선 여부·축 제목 등)을 많이 무시하므로,
+   그래프 정보를 직접 읽어 캔버스에 그린 뒤, 그 자리에 그림을 넣음 (꺾은선·막대·영역·원 그래프) */
+async function chartsToImages(zip) {
+  // 테마 색 읽기 (accent1 등 → 실제 색)
+  const theme = {};
+  const tf = Object.keys(zip.files).find(n => /^ppt\/theme\/theme\d+\.xml$/.test(n));
+  if (tf) {
+    const tx = await zip.file(tf).async('text');
+    const cs = (tx.match(/<a:clrScheme[\s\S]*?<\/a:clrScheme>/) || [''])[0];
+    for (const m of cs.matchAll(/<a:(dk1|lt1|dk2|lt2|accent\d|hlink|folHlink)>[\s\S]*?(?:srgbClr val="([0-9A-Fa-f]{6})"|lastClr="([0-9A-Fa-f]{6})")[\s\S]*?<\/a:\1>/g)) theme[m[1]] = '#' + (m[2] || m[3]);
+    theme.tx1 = theme.dk1; theme.bg1 = theme.lt1; theme.tx2 = theme.dk2; theme.bg2 = theme.lt2;
+  }
+  const NS_C = 'http://schemas.openxmlformats.org/drawingml/2006/chart', NS_A = 'http://schemas.openxmlformats.org/drawingml/2006/main';
+  const kids = (el, ns, name) => el ? [...el.children].filter(c => c.localName === name && c.namespaceURI === ns) : [];
+  const kid = (el, ns, name) => kids(el, ns, name)[0] || null;
+  const C = (el, name) => kid(el, NS_C, name), A = (el, name) => kid(el, NS_A, name);
+  const val = (el, d) => el && el.getAttribute('val') != null ? el.getAttribute('val') : d;
+  const deep = (el, ns, name) => el ? el.getElementsByTagNameNS(ns, name)[0] || null : null;
+  // 색 읽기 (srgbClr / schemeClr)
+  const colorOf = el => {
+    if (!el) return null;
+    const s = deep(el, NS_A, 'srgbClr'); if (s) return '#' + s.getAttribute('val');
+    const k = deep(el, NS_A, 'schemeClr'); if (k) return theme[k.getAttribute('val')] || null;
+    return null;
+  };
+  // 글자 모양 (크기 pt·색) 읽기
+  let baseSz = null;                                          // 그래프 전체 기본 글자 크기
+  const textStyle = (el, dsz, dcol) => {
+    const r = el ? (deep(el, NS_A, 'defRPr') || deep(el, NS_A, 'rPr')) : null;
+    const sz = r && r.getAttribute('sz') ? +r.getAttribute('sz') / 100 : (baseSz ? baseSz : dsz);
+    const fill = r ? A(r, 'solidFill') : null;
+    return { sz, color: colorOf(fill) || dcol, bold: r && r.getAttribute('b') === '1' };
+  };
+  const richText = el => { const t = el ? [...el.getElementsByTagNameNS(NS_A, 't')].map(x => x.textContent).join('') : ''; return t; };
+  const nums = el => { const m = []; if (!el) return m; for (const p of el.getElementsByTagNameNS(NS_C, 'pt')) m[+p.getAttribute('idx')] = (C(p, 'v') || {}).textContent; return m; };
+  const FONT = '"Pretendard","Malgun Gothic","맑은 고딕","Apple SD Gothic Neo",sans-serif';
+  const DEF = [theme.accent1, theme.accent2, theme.accent3, theme.accent4, theme.accent5, theme.accent6].filter(Boolean);
+  if (!DEF.length) DEF.push('#4472c4', '#ed7d31', '#a5a5a5', '#ffc000', '#5b9bd5', '#70ad47');
+
+  let count = 0;
+  for (const name of Object.keys(zip.files).filter(n => /^ppt\/slides\/slide\d+\.xml$/.test(n))) {
+    let xml = await zip.file(name).async('text');
+    if (!xml.includes('drawingml/2006/chart')) continue;
+    const rp = name.replace(/([^/]+)$/, '_rels/$1.rels'); if (!zip.file(rp)) continue;
+    let rels = await zip.file(rp).async('text');
+    const frames = [...xml.matchAll(/<p:graphicFrame>[\s\S]*?<\/p:graphicFrame>/g)];
+    for (const fm of frames) {
+      const fx = fm[0], rid = (fx.match(/<c:chart\b[^>]*r:id="([^"]+)"/) || [])[1]; if (!rid) continue;
+      const rel = rels.match(new RegExp(`<Relationship[^>]*Id="${rid}"[^>]*>`)); if (!rel) continue;
+      const target = rel[0].match(/Target="([^"]+)"/)[1];
+      const cpath = target.startsWith('/') ? target.slice(1) : 'ppt/' + target.replace(/^\.\.\//, '');
+      const cf = zip.file(cpath); if (!cf) continue;
+      const off = fx.match(/<a:off x="(-?\d+)" y="(-?\d+)"\/>/), ext = fx.match(/<a:ext cx="(\d+)" cy="(\d+)"\/>/);
+      if (!off || !ext) continue;
+      try {
+        const doc = new DOMParser().parseFromString(await cf.async('text'), 'application/xml');
+        const png = drawChart(doc, +ext[1] / 9525, +ext[2] / 9525);    // EMU → 화면 px
+        if (!png) continue;
+        const media = `ppt/media/image-chart-${++count}.png`;
+        zip.file(media, png);
+        const nid = 'rIdChartImg' + count;
+        rels = rels.replace('</Relationships>', `<Relationship Id="${nid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image-chart-${count}.png"/></Relationships>`);
+        const pic = `<p:pic><p:nvPicPr><p:cNvPr id="${90000 + count}" name="Chart ${count}"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="${nid}"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr><a:xfrm><a:off x="${off[1]}" y="${off[2]}"/><a:ext cx="${ext[1]}" cy="${ext[2]}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>`;
+        xml = xml.replace(fx, pic);
+      } catch (e) { console.warn('그래프 변환 실패', e); }
+    }
+    zip.file(name, xml); zip.file(rp, rels);
+  }
+  return count;
+
+  // 그래프 한 개 그리기 → PNG 바이트 (화면 2배 선명도)
+  function drawChart(doc, W, H) {
+    const chart = doc.getElementsByTagNameNS(NS_C, 'chart')[0]; if (!chart) return null;
+    const plot = C(chart, 'plotArea'); if (!plot) return null;
+    const type = ['lineChart', 'barChart', 'areaChart', 'pieChart', 'doughnutChart', 'line3DChart', 'bar3DChart'].map(t => C(plot, t)).find(Boolean);
+    if (!type) return null;
+    const kind = type.localName.replace('3D', '');
+    { const top = [...doc.documentElement.children].find(c => c.localName === 'txPr'); const d = top && deep(top, NS_A, 'defRPr'); baseSz = d && d.getAttribute('sz') ? +d.getAttribute('sz') / 100 : null; }
+    const S = 2, cv = newCanvas(W * S, H * S, false), g = cv.getContext('2d');
+    g.scale(S, S);
+    const px = pt => pt * 96 / 72;                                    // pt → 화면 px
+    const font = (st) => `${st.bold ? 'bold ' : ''}${px(st.sz)}px ${FONT}`;
+    // 계열(데이터) 읽기
+    const series = kids(type, NS_C, 'ser').map((s, i) => {
+      const sp = C(s, 'spPr'), ln = sp ? A(sp, 'ln') : null;
+      const lineCol = ln ? colorOf(A(ln, 'solidFill')) : null, fillCol = sp ? colorOf(A(sp, 'solidFill')) : null;
+      const cats = nums(C(s, 'cat')), vals = nums(C(s, 'val')).map(v => v == null ? null : +v);
+      const pts = kids(s, NS_C, 'dPt').map(d => ({ i: +val(C(d, 'idx'), 0), col: colorOf(A(C(d, 'spPr'), 'solidFill')) }));
+      return {
+        name: richText(C(s, 'tx')) || (nums(C(s, 'tx'))[0] || `계열 ${i + 1}`), cats, vals, pts,
+        color: (kind === 'lineChart' ? lineCol || fillCol : fillCol || lineCol) || DEF[i % DEF.length],
+        width: ln && ln.getAttribute('w') ? +ln.getAttribute('w') / 12700 : 2.25,
+        smooth: val(C(s, 'smooth'), '0') === '1',
+        marker: val(C(C(s, 'marker'), 'symbol'), kind === 'lineChart' ? 'none' : 'none'),
+      };
+    });
+    if (!series.length) return null;
+    let y = 6;
+    // 제목
+    const title = C(chart, 'title'), autoDel = val(C(chart, 'autoTitleDeleted'), '0') === '1';
+    if ((title || series.length === 1) && !autoDel) {           // 계열이 하나면 파워포인트처럼 계열 이름이 제목
+      const t = richText(title) || (series.length === 1 ? series[0].name : '');
+      if (t) { const st = textStyle(title, 14, '#595959'); g.font = font(st); g.fillStyle = st.color; g.textAlign = 'center'; g.textBaseline = 'top'; g.fillText(t, W / 2, y); y += px(st.sz) * 1.5; }
+    }
+    // 범례
+    const legend = C(chart, 'legend');
+    let legH = 0;
+    let legRight = 0;
+    if (legend) {
+      const st = textStyle(C(legend, 'txPr'), 10, '#595959'); legend._st = st;
+      legend._pos = val(C(legend, 'legendPos'), 'r');
+      if (legend._pos === 'r' || legend._pos === 'l') {           // 오른쪽 범례: 글자 폭만큼 자리 비우기
+        g.font = font(st);
+        const names = (kind === 'pieChart' || kind === 'doughnutChart') ? (series[0].cats || []) : series.map(s => s.name);
+        legRight = Math.max(0, ...names.map(t => g.measureText(String(t || '')).width)) + px(st.sz) + 24;
+      } else legH = px(st.sz) * 1.8;
+    }
+    const drawLegend = (items, yy) => {
+      if (!legend) return;
+      if (legRight) {                                              // 세로로 한 줄씩
+        const st = legend._st, lh = px(st.sz) * 1.5, sw = px(st.sz) * 0.8;
+        g.font = font(st); g.textBaseline = 'middle'; g.textAlign = 'left';
+        let yy2 = (y + H) / 2 - items.length * lh / 2 + lh / 2;
+        items.forEach(it => { const x = W - legRight + 8; g.fillStyle = it.color; g.fillRect(x, yy2 - sw / 2, sw, sw); g.fillStyle = st.color; g.fillText(it.name, x + sw + 5, yy2); yy2 += lh; });
+        return;
+      }
+      const st = legend._st; g.font = font(st); g.textBaseline = 'middle';
+      const sw = px(st.sz) * 0.8, gap = 14;
+      const widths = items.map(it => sw + 5 + g.measureText(it.name).width);
+      let x = (W - widths.reduce((a, b) => a + b + gap, -gap)) / 2;
+      items.forEach((it, k) => { g.fillStyle = it.color; g.fillRect(x, yy - sw / 2, sw, sw); g.fillStyle = st.color; g.textAlign = 'left'; g.fillText(it.name, x + sw + 5, yy); x += widths[k] + gap; });
+    };
+    // 원·도넛 그래프
+    if (kind === 'pieChart' || kind === 'doughnutChart') {
+      const s = series[0], tot = s.vals.reduce((a, b) => a + (b || 0), 0) || 1;
+      const cx = (W - legRight) / 2, cy = (y + H - legH) / 2, r = Math.min(W - legRight, H - y - legH) / 2 - 8;
+      let a0 = -Math.PI / 2;
+      const items = [];
+      s.vals.forEach((v, i) => {
+        const col = (s.pts.find(p => p.i === i) || {}).col || DEF[i % DEF.length];
+        const a1 = a0 + (v || 0) / tot * Math.PI * 2;
+        g.beginPath(); g.moveTo(cx, cy); g.arc(cx, cy, r, a0, a1); g.closePath(); g.fillStyle = col; g.fill();
+        g.strokeStyle = 'rgba(255,255,255,.9)'; g.lineWidth = 1.5; g.stroke();
+        items.push({ name: s.cats[i] || '', color: col }); a0 = a1;
+      });
+      if (kind === 'doughnutChart') { g.globalCompositeOperation = 'destination-out'; g.beginPath(); g.arc(cx, cy, r * (+val(C(type, 'holeSize'), 50) / 100), 0, Math.PI * 2); g.fill(); g.globalCompositeOperation = 'source-over'; }
+      drawLegend(items, H - legH / 2);
+      return dataBytes(cv);
+    }
+    // 축 정보
+    const catAx = C(plot, 'catAx') || C(plot, 'dateAx'), valAx = C(plot, 'valAx');
+    const axInfo = ax => {
+      if (!ax) return { del: true };
+      const sp = C(ax, 'spPr'), ln = sp ? A(sp, 'ln') : null, noLine = ln && A(ln, 'noFill');
+      return {
+        del: val(C(ax, 'delete'), '0') === '1', title: richText(C(ax, 'title')), tst: textStyle(C(ax, 'title'), 10, '#595959'),
+        lst: textStyle(C(ax, 'txPr'), 9, '#595959'), line: noLine ? null : (ln ? colorOf(A(ln, 'solidFill')) : '#bfbfbf'),
+        grid: C(ax, 'majorGridlines') ? (colorOf(A(C(C(ax, 'majorGridlines'), 'spPr'), 'ln')) || '#d9d9d9') : null,
+        min: C(C(ax, 'scaling'), 'min'), max: C(C(ax, 'scaling'), 'max'),
+        tick: val(C(ax, 'majorTickMark'), 'out'), lblPos: val(C(ax, 'tickLblPos'), 'nextTo'),
+      };
+    };
+    const ca = axInfo(catAx), va = axInfo(valAx);
+    const horiz = kind === 'barChart' && val(C(type, 'barDir'), 'col') === 'bar';
+    // 값 범위 (정해져 있으면 그대로, 아니면 보기 좋은 눈금으로)
+    const all = series.flatMap(s => s.vals.filter(v => v != null));
+    const stacked = /stacked/i.test(val(C(type, 'grouping'), ''));
+    let vmax = va.max ? +va.max.getAttribute('val') : null, vmin = va.min ? +va.min.getAttribute('val') : null;
+    const dataMax = stacked ? Math.max(...series[0].vals.map((_, i) => series.reduce((a, s) => a + (s.vals[i] || 0), 0))) : Math.max(...all);
+    const dataMin = Math.min(0, ...all);
+    const nice = v => { const p = Math.pow(10, Math.floor(Math.log10(Math.abs(v) || 1))); const n = v / p; return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10) * p; };
+    const stepV = nice(((vmax ?? dataMax) - (vmin ?? dataMin)) / 5 || 1);
+    if (vmax == null) vmax = Math.ceil(dataMax / stepV) * stepV || 1;
+    if (vmin == null) vmin = Math.floor(dataMin / stepV) * stepV;
+    const cats = series[0].cats.length ? series[0].cats : series[0].vals.map((_, i) => String(i + 1));
+    const n = cats.length;
+    // 바깥 여백 계산
+    const bottomLeg = legend ? legH : 0;
+    let left = 8, right = 10 + legRight, top = y + 4, bottom = 6 + bottomLeg;
+    const fmt = v => Math.abs(v) >= 1000 ? v.toLocaleString() : String(+v.toFixed(2));
+    if (!ca.del) { bottom += px(ca.lst.sz) * 1.6; if (ca.title) bottom += px(ca.tst.sz) * 1.6; }
+    if (!va.del) { g.font = font(va.lst); left += Math.max(g.measureText(fmt(vmax)).width, g.measureText(fmt(vmin)).width) + 8; if (va.title) left += px(va.tst.sz) * 1.6; }
+    const P = { x0: left, x1: W - right, y0: top, y1: H - bottom };
+    const between = val(C(valAx, 'crossBetween'), 'between') === 'between' || kind === 'barChart';
+    const band = (P.x1 - P.x0) / Math.max(1, between ? n : n - 1);
+    const xOf = i => between ? P.x0 + band * (i + 0.5) : P.x0 + band * i;
+    const yOf = v => P.y1 - (v - vmin) / (vmax - vmin) * (P.y1 - P.y0);
+    // 격자선
+    if (va.grid) { g.strokeStyle = va.grid; g.lineWidth = 0.75; for (let v = vmin; v <= vmax + 1e-9; v += stepV) { const yy = Math.round(yOf(v)) + 0.5; g.beginPath(); g.moveTo(P.x0, yy); g.lineTo(P.x1, yy); g.stroke(); } }
+    // 값 눈금 글자
+    if (!va.del) {
+      g.font = font(va.lst); g.fillStyle = va.lst.color; g.textAlign = 'right'; g.textBaseline = 'middle';
+      for (let v = vmin; v <= vmax + 1e-9; v += stepV) g.fillText(fmt(v), P.x0 - 6, yOf(v));
+      if (va.title) { g.save(); g.font = font(va.tst); g.fillStyle = va.tst.color; g.translate(8 + px(va.tst.sz) / 2, (P.y0 + P.y1) / 2); g.rotate(-Math.PI / 2); g.textAlign = 'center'; g.fillText(va.title, 0, 0); g.restore(); }
+      if (va.line) { g.strokeStyle = va.line; g.lineWidth = 1; g.beginPath(); g.moveTo(P.x0, P.y0); g.lineTo(P.x0, P.y1); g.stroke(); }
+    }
+    // 항목 축 (아래)
+    if (!ca.del) {
+      if (ca.line) { g.strokeStyle = ca.line; g.lineWidth = 1; g.beginPath(); g.moveTo(P.x0, Math.round(P.y1) + 0.5); g.lineTo(P.x1, Math.round(P.y1) + 0.5); g.stroke(); }
+      g.font = font(ca.lst); g.fillStyle = ca.lst.color; g.textAlign = 'center'; g.textBaseline = 'top';
+      const ty = P.y1 + (ca.tick === 'out' ? 7 : 4);
+      cats.forEach((c, i) => {
+        if (ca.tick === 'out' && ca.line) { g.strokeStyle = ca.line; g.beginPath(); g.moveTo(xOf(i), P.y1); g.lineTo(xOf(i), P.y1 + 4); g.stroke(); }
+        g.fillText(c ?? '', xOf(i), ty);
+      });
+      if (ca.title) { g.font = font(ca.tst); g.fillStyle = ca.tst.color; g.fillText(ca.title, (P.x0 + P.x1) / 2, ty + px(ca.lst.sz) * 1.6); }
+    }
+    // 데이터 그리기
+    const path = (pts, smooth) => {
+      g.moveTo(pts[0][0], pts[0][1]);
+      if (!smooth || pts.length < 3) { pts.slice(1).forEach(p => g.lineTo(p[0], p[1])); return; }
+      for (let i = 0; i < pts.length - 1; i++) {                     // 부드러운 곡선 (Catmull-Rom)
+        const p0 = pts[i - 1] || pts[i], p1 = pts[i], p2 = pts[i + 1], p3 = pts[i + 2] || p2, t = 1 / 6;
+        g.bezierCurveTo(p1[0] + (p2[0] - p0[0]) * t, p1[1] + (p2[1] - p0[1]) * t, p2[0] - (p3[0] - p1[0]) * t, p2[1] - (p3[1] - p1[1]) * t, p2[0], p2[1]);
+      }
+    };
+    if (kind === 'barChart') {
+      const ns = series.length, gw = band * 0.7, bw = stacked ? gw : gw / ns, base = [];
+      series.forEach((s, k) => s.vals.forEach((v, i) => {
+        if (v == null) return;
+        const b0 = stacked ? (base[i] || 0) : 0, x = xOf(i) - gw / 2 + (stacked ? 0 : k * bw);
+        g.fillStyle = (s.pts.find(p => p.i === i) || {}).col || s.color;
+        const ya = yOf(b0 + v), yb = yOf(b0);
+        g.fillRect(x, Math.min(ya, yb), bw * 0.92, Math.abs(yb - ya));
+        if (stacked) base[i] = b0 + v;
+      }));
+    } else {
+      series.forEach(s => {
+        const pts = s.vals.map((v, i) => v == null ? null : [xOf(i), yOf(v)]).filter(Boolean);
+        if (!pts.length) return;
+        g.beginPath(); path(pts, s.smooth);
+        if (kind === 'areaChart') { g.lineTo(pts[pts.length - 1][0], yOf(Math.max(vmin, 0))); g.lineTo(pts[0][0], yOf(Math.max(vmin, 0))); g.closePath(); g.fillStyle = s.color; g.globalAlpha = 0.85; g.fill(); g.globalAlpha = 1; }
+        else { g.strokeStyle = s.color; g.lineWidth = px(s.width); g.lineJoin = 'round'; g.lineCap = 'round'; g.stroke(); }
+        if (kind === 'lineChart' && s.marker !== 'none') pts.forEach(p => { g.beginPath(); g.arc(p[0], p[1], 3.5, 0, Math.PI * 2); g.fillStyle = s.color; g.fill(); });
+      });
+    }
+    if (horiz) { /* 가로 막대는 세로 막대 모양으로 그림 (드묾) */ }
+    drawLegend(series.map(s => ({ name: s.name, color: s.color })), H - legH / 2);
+    return dataBytes(cv);
+  }
+  // 캔버스 → PNG 바이트
+  function dataBytes(cv) {
+    const b64 = cv.toDataURL('image/png').split(',')[1], bin = atob(b64), u = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+    return u;
+  }
+}
+
+/* ---------- PPT 정리 2: 틀(마스터)에서 물려받는 글자 크기·색·정렬을 글자에 직접 적기 ----------
+   파워포인트로 만든 파일은 제목·본문 글자 크기를 '틀'에 정해 두고 물려받게 하는데,
+   미리보기 도구는 이것을 잘 못 따라가서 글자가 작게 나옴 → 실제 값을 찾아서 적어 줌 */
+async function inheritTextStyles(zip) {
+  const NA = 'http://schemas.openxmlformats.org/drawingml/2006/main', NP = 'http://schemas.openxmlformats.org/presentationml/2006/main';
+  const parse = async p => { const f = zip.file(p); return f ? new DOMParser().parseFromString(await f.async('text'), 'application/xml') : null; };
+  const relsOf = async p => { const f = zip.file(p.replace(/([^/]+)$/, '_rels/$1.rels')); return f ? await f.async('text') : ''; };
+  const resolve = (base, t) => { const parts = base.split('/').slice(0, -1); for (const s of t.split('/')) { if (s === '..') parts.pop(); else if (s !== '.') parts.push(s); } return parts.join('/'); };
+  const targetOf = (rels, type) => { const m = rels.match(new RegExp(`<Relationship[^>]*Type="[^"]*/${type}"[^>]*Target="([^"]+)"`)) || rels.match(new RegExp(`<Relationship[^>]*Target="([^"]+)"[^>]*Type="[^"]*/${type}"`)); return m ? m[1] : null; };
+  const kid = (el, ns, n) => el ? [...el.children].find(c => c.localName === n && c.namespaceURI === ns) || null : null;
+  // 목록 모양(lstStyle 또는 txStyles 안의 lvlNpPr)에서 단계별 글자 모양 뽑기
+  const levels = lst => {
+    const out = {};
+    if (!lst) return out;
+    for (let i = 1; i <= 9; i++) {
+      const pp = kid(lst, NA, `lvl${i}pPr`); if (!pp) continue;
+      const d = kid(pp, NA, 'defRPr');
+      out[i - 1] = { algn: pp.getAttribute('algn'), sz: d && d.getAttribute('sz'), b: d && d.getAttribute('b'), fill: d && kid(d, NA, 'solidFill') };
+    }
+    return out;
+  };
+  // 겹쳐 적용 (뒤쪽이 우선)
+  const merge = (...ls) => { const o = {}; ls.forEach(l => { if (!l) return; for (const k in l) { o[k] = o[k] || {}; for (const a of ['algn', 'sz', 'b', 'fill']) if (l[k][a] != null) o[k][a] = l[k][a]; } }); return o; };
+  const phOf = sp => { const nv = sp.getElementsByTagNameNS(NP, 'ph')[0]; return nv ? { type: nv.getAttribute('type') || 'obj', idx: nv.getAttribute('idx') } : null; };
+  const styleKind = t => (t === 'title' || t === 'ctrTitle') ? 'title' : (['body', 'subTitle', 'obj'].includes(t) ? 'body' : 'other');
+  // 틀(레이아웃·마스터) 안의 자리(placeholder)들 모으기
+  const phMap = doc => {
+    const m = [];
+    if (!doc) return m;
+    for (const sp of doc.getElementsByTagNameNS(NP, 'sp')) { const ph = phOf(sp); if (ph) m.push({ ph, lst: levels(sp.getElementsByTagNameNS(NA, 'lstStyle')[0]) }); }
+    return m;
+  };
+  const findPh = (list, ph) => list.find(x => ph.idx != null && x.ph.idx === ph.idx) || list.find(x => x.ph.type === ph.type) || list.find(x => styleKind(x.ph.type) === styleKind(ph.type) && x.ph.type !== 'obj');
+  // 발표 전체 기본 글자 (defaultTextStyle)
+  const pres = await parse('ppt/presentation.xml');
+  const defLv = levels(pres && pres.getElementsByTagNameNS(NP, 'defaultTextStyle')[0]);
+  const cache = {};
+  let changed = 0;
+  for (const name of Object.keys(zip.files).filter(n => /^ppt\/slides\/slide\d+\.xml$/.test(n))) {
+    const doc = await parse(name); if (!doc) continue;
+    const lay = targetOf(await relsOf(name), 'slideLayout'); if (!lay) continue;
+    const layPath = resolve(name, lay);
+    if (!cache[layPath]) {
+      const ld = await parse(layPath), mp = resolve(layPath, targetOf(await relsOf(layPath), 'slideMaster') || '');
+      const md = await parse(mp);
+      const tx = md && md.getElementsByTagNameNS(NP, 'txStyles')[0];
+      cache[layPath] = {
+        lay: phMap(ld), mas: phMap(md),
+        title: levels(tx && kid(tx, NP, 'titleStyle')), body: levels(tx && kid(tx, NP, 'bodyStyle')), other: levels(tx && kid(tx, NP, 'otherStyle')),
+      };
+    }
+    const T = cache[layPath];
+    let dirty = false;
+    for (const sp of doc.getElementsByTagNameNS(NP, 'sp')) {
+      const tb = kid(sp, NP, 'txBody'); if (!tb) continue;
+      const ph = phOf(sp);
+      let eff;
+      if (ph) {
+        const k = styleKind(ph.type), m = findPh(T.mas, ph), l = findPh(T.lay, ph);
+        eff = merge(k === 'other' ? defLv : null, T[k], m && m.lst, l && l.lst, levels(kid(tb, NA, 'lstStyle')));
+      } else eff = merge(defLv, T.other, levels(kid(tb, NA, 'lstStyle')));
+      // 글자 자동 맞춤(크기 줄이기) 비율
+      const bp = kid(tb, NA, 'bodyPr'), na = bp && kid(bp, NA, 'normAutofit');
+      const scale = na && na.getAttribute('fontScale') ? +na.getAttribute('fontScale') / 100000 : 1;
+      for (const p of [...tb.children].filter(c => c.localName === 'p')) {
+        let pPr = kid(p, NA, 'pPr');
+        const lvl = pPr && pPr.getAttribute('lvl') ? +pPr.getAttribute('lvl') : 0;
+        const e = eff[lvl] || eff[0] || {};
+        if (e.algn && !(pPr && pPr.getAttribute('algn'))) {
+          if (!pPr) { pPr = doc.createElementNS(NA, 'a:pPr'); p.insertBefore(pPr, p.firstChild); }
+          pPr.setAttribute('algn', e.algn); dirty = true;
+        }
+        for (const r of [...p.children].filter(c => c.localName === 'r' || c.localName === 'fld' || c.localName === 'endParaRPr')) {
+          let rPr = r.localName === 'endParaRPr' ? r : kid(r, NA, 'rPr');
+          if (!rPr) { rPr = doc.createElementNS(NA, 'a:rPr'); r.insertBefore(rPr, r.firstChild); }
+          const own = rPr.getAttribute('sz');
+          const sz = own ? +own : (e.sz ? +e.sz : null);
+          if (sz) { const v = String(Math.round(sz * scale)); if (v !== own) { rPr.setAttribute('sz', v); dirty = true; } }
+          if (e.b && !rPr.getAttribute('b')) { rPr.setAttribute('b', e.b); dirty = true; }
+          if (e.fill && !kid(rPr, NA, 'solidFill') && !kid(rPr, NA, 'gradFill') && !kid(rPr, NA, 'noFill')) {
+            const ln = kid(rPr, NA, 'ln'); rPr.insertBefore(e.fill.cloneNode(true), ln ? ln.nextSibling : rPr.firstChild); dirty = true;
+          }
+        }
+      }
+    }
+    if (dirty) { zip.file(name, new XMLSerializer().serializeToString(doc)); changed++; }
+  }
+  return changed;
+}
+
+/* ---------- PPT 정리 3: 표 기본 서식 넣기 ----------
+   파워포인트에서 표를 넣으면 기본 서식(보통 스타일 2 - 강조 1)이 붙는데, 파일 안에는 이름만 있고 내용이 없음 → 내용을 넣어 줌 */
+async function addTableStyle(zip) {
+  const ID = '{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}';
+  let used = false;
+  for (const n of Object.keys(zip.files).filter(f => /^ppt\/slides\/slide\d+\.xml$/.test(f))) {
+    const t = await zip.file(n).async('text');
+    if (t.includes('<a:tbl>') && (t.includes(ID) || !/<a:tableStyleId>/.test(t))) { used = true; break; }
+  }
+  if (!used) return 0;
+  const f = zip.file('ppt/tableStyles.xml');
+  let xml = f ? await f.async('text') : `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><a:tblStyleLst xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" def="${ID}"/>`;
+  if (xml.includes(`styleId="${ID}"`)) return 0;
+  const B = '<a:ln w="12700" cmpd="sng"><a:solidFill><a:schemeClr val="lt1"/></a:solidFill></a:ln>';
+  const fill = v => `<a:fill><a:solidFill><a:schemeClr val="accent1">${v ? `<a:tint val="${v}"/>` : ''}</a:schemeClr></a:solidFill></a:fill>`;
+  const txt = (b, c) => `<a:tcTxStyle${b ? ' b="on"' : ''}><a:fontRef idx="minor"><a:prstClr val="black"/></a:fontRef><a:schemeClr val="${c}"/></a:tcTxStyle>`;
+  const style = `<a:tblStyle styleId="${ID}" styleName="Medium Style 2 - Accent 1">` +
+    `<a:wholeTbl>${txt(false, 'dk1')}<a:tcStyle><a:tcBdr><a:left>${B}</a:left><a:right>${B}</a:right><a:top>${B}</a:top><a:bottom>${B}</a:bottom><a:insideH>${B}</a:insideH><a:insideV>${B}</a:insideV></a:tcBdr>${fill('20000')}</a:tcStyle></a:wholeTbl>` +
+    `<a:band1H><a:tcStyle><a:tcBdr/>${fill('40000')}</a:tcStyle></a:band1H><a:band2H><a:tcStyle><a:tcBdr/></a:tcStyle></a:band2H>` +
+    `<a:band1V><a:tcStyle><a:tcBdr/>${fill('40000')}</a:tcStyle></a:band1V><a:band2V><a:tcStyle><a:tcBdr/></a:tcStyle></a:band2V>` +
+    `<a:lastCol>${txt(true, 'lt1')}<a:tcStyle><a:tcBdr/>${fill()}</a:tcStyle></a:lastCol><a:firstCol>${txt(true, 'lt1')}<a:tcStyle><a:tcBdr/>${fill()}</a:tcStyle></a:firstCol>` +
+    `<a:lastRow>${txt(true, 'lt1')}<a:tcStyle><a:tcBdr><a:top><a:ln w="38100" cmpd="sng"><a:solidFill><a:schemeClr val="lt1"/></a:solidFill></a:ln></a:top></a:tcBdr>${fill()}</a:tcStyle></a:lastRow>` +
+    `<a:firstRow>${txt(true, 'lt1')}<a:tcStyle><a:tcBdr><a:bottom><a:ln w="38100" cmpd="sng"><a:solidFill><a:schemeClr val="lt1"/></a:solidFill></a:ln></a:bottom></a:tcBdr>${fill()}</a:tcStyle></a:firstRow></a:tblStyle>`;
+  xml = /<a:tblStyleLst[^>]*\/>/.test(xml) ? xml.replace(/<a:tblStyleLst([^>]*)\/>/, `<a:tblStyleLst$1>${style}</a:tblStyleLst>`) : xml.replace('</a:tblStyleLst>', style + '</a:tblStyleLst>');
+  zip.file('ppt/tableStyles.xml', xml);
+  // 서식 이름이 없는 표에는 기본 서식 이름을 적어 줌
+  for (const n of Object.keys(zip.files).filter(f => /^ppt\/slides\/slide\d+\.xml$/.test(f))) {
+    const t = await zip.file(n).async('text');
+    const nt = t.replace(/<a:tblPr([^>]*)\/>/g, `<a:tblPr$1><a:tableStyleId>${ID}</a:tableStyleId></a:tblPr>`)
+      .replace(/<a:tblPr([^>]*)>(?![\s\S]*?<a:tableStyleId>)([\s\S]*?)<\/a:tblPr>/g, (m, a, inner) => inner.includes('tableStyleId') ? m : `<a:tblPr${a}>${inner}<a:tableStyleId>${ID}</a:tableStyleId></a:tblPr>`);
+    if (nt !== t) zip.file(n, nt);
+  }
+  if (!zip.file('ppt/tableStyles.xml')) return 0;
+  return 1;
+}
+
+/* ---------- PPT 정리 4: 미리보기 도구가 못 그리는 도형 바꾸기 ----------
+   별·하트·번개·달·말풍선 등은 같은 모양의 사용자 도형(꼭짓점 목록)으로, 순서도 도형은 비슷한 도형으로 */
+async function fixShapes(zip) {
+  const OK = new Set('arc bentArrow bentConnector3 bentUpArrow bevel blockArc bracePair bracketPair can chevron chord cube curvedConnector3 curvedDownArrow curvedLeftArrow curvedRightArrow curvedUpArrow decagon diagStripe diamond dodecagon donut downArrow downArrowCallout ellipse flowChartProcess foldedCorner frame halfFrame heptagon hexagon homePlate leftArrow leftArrowCallout leftRightArrow leftRightArrowCallout leftRightUpArrow leftUpArrow line noSmoking notchedRightArrow octagon parallelogram pentagon pie plaque plus quadArrow quadArrowCallout rect rightArrow rightArrowCallout round1Rect round2DiagRect round2SameRect roundRect rtTriangle snip1Rect snip2DiagRect snip2SameRect snipRoundRect straightConnector1 stripedRightArrow teardrop trapezoid triangle upArrow upArrowCallout upDownArrow uturnArrow corner'.split(' '));
+  const SIMILAR = {
+    flowChartDecision: 'diamond', flowChartTerminator: 'roundRect', flowChartAlternateProcess: 'roundRect', flowChartConnector: 'ellipse',
+    flowChartPreparation: 'hexagon', flowChartInputOutput: 'parallelogram', flowChartPredefinedProcess: 'rect', flowChartManualOperation: 'trapezoid',
+    flowChartExtract: 'triangle', flowChartInternalStorage: 'rect', flowChartOffpageConnector: 'homePlate', flowChartMagneticDisk: 'can',
+    smileyFace: 'ellipse', bentConnector2: 'line', bentConnector4: 'bentConnector3', curvedConnector2: 'curvedConnector3', straightConnector: 'line',
+    flowChartOnlineStorage: 'roundRect', flowChartDelay: 'round2SameRect', flowChartMerge: 'triangle', flowChartSort: 'diamond', flowChartCollate: 'diamond',
+    roundRectCallout: 'roundRect', rectCallout: 'rect', ellipseCallout: 'ellipse', borderCallout1: 'rect', callout1: 'rect', accentCallout1: 'rect',
+  };
+  const W = 100000;
+  const poly = pts => `<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l="0" t="0" r="r" b="b"/><a:pathLst><a:path w="${W}" h="${W}">` +
+    pts.map((p, i) => i ? `<a:lnTo><a:pt x="${Math.round(p[0] * W)}" y="${Math.round(p[1] * W)}"/></a:lnTo>` : `<a:moveTo><a:pt x="${Math.round(p[0] * W)}" y="${Math.round(p[1] * W)}"/></a:moveTo>`).join('') + '<a:close/></a:path></a:pathLst></a:custGeom>';
+  const star = (n, inner) => { const p = []; for (let i = 0; i < n * 2; i++) { const a = -Math.PI / 2 + i * Math.PI / n, r = i % 2 ? inner : 0.5; p.push([0.5 + r * Math.cos(a), 0.5 + r * Math.sin(a)]); } return p; };
+  const circle = (cx, cy, r, a0 = 0, a1 = Math.PI * 2, n = 40) => { const p = []; for (let i = 0; i <= n; i++) { const a = a0 + (a1 - a0) * i / n; p.push([cx + r * Math.cos(a), cy + r * Math.sin(a)]); } return p; };
+  const heart = () => { const p = []; for (let i = 0; i <= 60; i++) { const t = i / 60 * Math.PI * 2, x = 16 * Math.pow(Math.sin(t), 3), y = 13 * Math.cos(t) - 5 * Math.cos(2 * t) - 2 * Math.cos(3 * t) - Math.cos(4 * t); p.push([0.5 + x / 34, 0.42 - y / 30]); } return p; };
+  const callout = (base) => [...base];
+  const GEN = {
+    star4: () => star(4, 0.19), star5: () => star(5, 0.19), star6: () => star(6, 0.29), star7: () => star(7, 0.3), star8: () => star(8, 0.38),
+    star10: () => star(10, 0.42), star12: () => star(12, 0.42), star16: () => star(16, 0.44), star24: () => star(24, 0.45), star32: () => star(32, 0.46),
+    irregularSeal1: () => star(12, 0.3), irregularSeal2: () => star(14, 0.32),
+    heart, cloud: () => circle(0.5, 0.5, 0.5), sun: () => star(16, 0.36),
+    moon: () => [...circle(0.5, 0.5, 0.5, Math.PI / 2, Math.PI * 1.5, 30), ...circle(0.75, 0.5, 0.5, Math.PI * 1.5, Math.PI / 2 + Math.PI * 2 - Math.PI * 2, 30).reverse()].slice(0, 62),
+    lightningBolt: () => [[0.39, 0], [0.62, 0.3], [0.53, 0.34], [0.84, 0.62], [0.76, 0.66], [1, 1], [0.42, 0.72], [0.52, 0.68], [0.18, 0.44], [0.28, 0.4], [0, 0.17]],
+    wedgeRectCallout: () => [[0, 0], [1, 0], [1, 0.8], [0.42, 0.8], [0.2, 1], [0.25, 0.8], [0, 0.8]],
+    wedgeRoundRectCallout: () => [[0.05, 0], [0.95, 0], [1, 0.06], [1, 0.74], [0.95, 0.8], [0.42, 0.8], [0.2, 1], [0.25, 0.8], [0.05, 0.8], [0, 0.74], [0, 0.06]],
+    wedgeEllipseCallout: () => { const c = circle(0.5, 0.42, 0.5, Math.PI * 0.62, Math.PI * 2.52, 44).map(([x, y]) => [x, y * 0.84 / 0.5 * 0.5]); return [...c, [0.2, 1]]; },
+    cloudCallout: () => circle(0.5, 0.45, 0.45),
+    mathPlus: () => [[0.38, 0.12], [0.62, 0.12], [0.62, 0.38], [0.88, 0.38], [0.88, 0.62], [0.62, 0.62], [0.62, 0.88], [0.38, 0.88], [0.38, 0.62], [0.12, 0.62], [0.12, 0.38], [0.38, 0.38]],
+    mathMinus: () => [[0.12, 0.38], [0.88, 0.38], [0.88, 0.62], [0.12, 0.62]],
+    mathMultiply: () => [[0.2, 0.12], [0.5, 0.42], [0.8, 0.12], [0.88, 0.2], [0.58, 0.5], [0.88, 0.8], [0.8, 0.88], [0.5, 0.58], [0.2, 0.88], [0.12, 0.8], [0.42, 0.5], [0.12, 0.2]],
+    flowChartDocument: () => { const p = [[0, 0], [1, 0], [1, 0.82]]; for (let i = 0; i <= 20; i++) { const x = 1 - i / 20; p.push([x, 0.82 + 0.1 * Math.sin(x * Math.PI * 2)]); } return p; },
+    flowChartManualInput: () => [[0, 0.2], [1, 0], [1, 1], [0, 1]],
+    flowChartPunchedCard: () => [[0.2, 0], [1, 0], [1, 1], [0, 1], [0, 0.2]],
+    flowChartPunchedTape: () => { const p = []; for (let i = 0; i <= 20; i++) p.push([i / 20, 0.08 * Math.sin(i / 20 * Math.PI * 2)]); for (let i = 20; i >= 0; i--) p.push([i / 20, 0.92 + 0.08 * Math.sin(i / 20 * Math.PI * 2)]); return p; },
+    flowChartOr: () => circle(0.5, 0.5, 0.5), flowChartSummingJunction: () => circle(0.5, 0.5, 0.5),
+    wave: () => { const p = []; for (let i = 0; i <= 20; i++) p.push([i / 20, 0.1 - 0.1 * Math.sin(i / 20 * Math.PI * 2)]); for (let i = 20; i >= 0; i--) p.push([i / 20, 0.9 - 0.1 * Math.sin(i / 20 * Math.PI * 2)]); return p; },
+    doubleWave: () => GEN.wave(),
+    ribbon: () => [[0, 0.2], [0.15, 0.2], [0.15, 0], [0.85, 0], [0.85, 0.2], [1, 0.2], [0.92, 0.5], [1, 0.8], [0.85, 0.8], [0.85, 1], [0.15, 1], [0.15, 0.8], [0, 0.8], [0.08, 0.5]],
+    ribbon2: () => GEN.ribbon(),
+  };
+  let n = 0;
+  for (const name of Object.keys(zip.files).filter(f => /^ppt\/(slides|slideLayouts|slideMasters)\/[^/]+\.xml$/.test(f))) {
+    const xml = await zip.file(name).async('text');
+    const nx = xml.replace(/<a:prstGeom prst="([A-Za-z0-9]+)"\s*(?:\/>|>[\s\S]*?<\/a:prstGeom>)/g, (m, prst) => {
+      if (OK.has(prst)) return m;
+      n++;
+      if (GEN[prst]) return poly(GEN[prst]());
+      return `<a:prstGeom prst="${SIMILAR[prst] || 'rect'}"><a:avLst/></a:prstGeom>`;   // 모르는 도형은 가장 비슷한 것(없으면 네모)으로
+    });
+    if (nx !== xml) zip.file(name, nx);
+  }
+  return n;
+}
+
+// 글 문단 정리: 한 문단 안에 문단 설정(a:pPr)이 여러 번 들어 있으면 첫 번째만 남김 (정렬이 사라지는 문제),
+// 일부러 넣은 여러 칸 띄어쓰기는 줄어들지 않는 띄어쓰기로 바꿈
+async function fixParagraphs(zip) {
+  let n = 0;
+  for (const name of Object.keys(zip.files).filter(f => /^ppt\/(slides|slideLayouts|slideMasters)\/[^/]+\.xml$/.test(f))) {
+    const xml = await zip.file(name).async('text');
+    let nx = xml.replace(/<a:p>([\s\S]*?)<\/a:p>/g, (m, inner) => {
+      let first = true;
+      const fixed = inner.replace(/<a:pPr\b[^>]*?(?:\/>|>[\s\S]*?<\/a:pPr>)/g, pp => { if (first) { first = false; return pp; } n++; return ''; });
+      return '<a:p>' + fixed + '</a:p>';
+    });
+    nx = nx.replace(/<a:t>([^<]*)<\/a:t>/g, (m, t) => {
+      if (!/ {2,}|^ | $/.test(t)) return m;
+      n++; return '<a:t>' + t.replace(/ {2,}/g, sp => ' ' + '\u00a0'.repeat(sp.length - 1)).replace(/^ /, '\u00a0').replace(/ $/, '\u00a0') + '</a:t>';
+    });
+    if (nx !== xml) zip.file(name, nx);
+  }
+  return n;
+}
+// 점선 이름(sysDash 등)을 미리보기 도구가 아는 이름(dash 등)으로 바꿈
+async function fixDashes(zip) {
+  const map = { sysDash: 'dash', sysDot: 'dot', sysDashDot: 'dashDot', sysDashDotDot: 'lgDashDotDot' };
+  let n = 0;
+  for (const name of Object.keys(zip.files).filter(f => /^ppt\/(slides|slideLayouts|slideMasters)\/[^/]+\.xml$/.test(f))) {
+    const xml = await zip.file(name).async('text');
+    const nx = xml.replace(/<a:prstDash val="(sysDash|sysDot|sysDashDot|sysDashDotDot)"\/>/g, (m, v) => { n++; return `<a:prstDash val="${map[v]}"/>`; });
+    if (nx !== xml) zip.file(name, nx);
+  }
+  return n;
+}
+// 쪽 번호 칸(자동 번호)을 실제 번호 글자로 바꿔 적음 (미리보기 도구는 자동 번호를 못 그림)
+async function fillSlideNumbers(zip) {
+  const pres = zip.file('ppt/presentation.xml'), prel = zip.file('ppt/_rels/presentation.xml.rels');
+  if (!pres || !prel) return 0;
+  const px = await pres.async('text'), rx = await prel.async('text');
+  const ids = [...px.matchAll(/<p:sldId\b[^>]*r:id="([^"]+)"/g)].map(m => m[1]);
+  let n = 0;
+  for (let i = 0; i < ids.length; i++) {
+    const m = rx.match(new RegExp(`<Relationship[^>]*Id="${ids[i]}"[^>]*>`)); if (!m) continue;
+    const t = (m[0].match(/Target="([^"]+)"/) || [])[1]; if (!t) continue;
+    const path = 'ppt/' + t.replace(/^\/?ppt\//, '').replace(/^\.\//, ''), f = zip.file(path); if (!f) continue;
+    let xml = await f.async('text');
+    const nx = xml.replace(/<a:fld\b[^>]*type="slidenum"[^>]*>([\s\S]*?)<\/a:fld>/g, (m0, inner) => {
+      n++; return '<a:r>' + inner.replace(/<a:t>[\s\S]*?<\/a:t>/, `<a:t>${i + 1}</a:t>`).replace(/<a:pPr[\s\S]*?(\/>|<\/a:pPr>)/, '') + '</a:r>';
+    });
+    if (nx !== xml) zip.file(path, nx);
+  }
+  return n;
+}
+// 미리보기 도구는 이름이 'image'로 시작하는 그림만 불러오므로, 다른 이름(예: COVER-image-1.jpeg)은 이름을 바꾸고 연결도 고침
+async function renameMedia(zip) {
+  const odd = Object.keys(zip.files).filter(n => /^ppt\/media\/[^/]+$/.test(n) && !/^ppt\/media\/image/.test(n) && !/^ppt\/media\/media/.test(n));
+  if (!odd.length) return 0;
+  const map = {};
+  for (const n of odd) {
+    const base = n.split('/').pop(), nb = 'image-fx-' + base;
+    map[base] = nb;
+    zip.file('ppt/media/' + nb, await zip.file(n).async('uint8array'));
+    zip.remove(n);
+  }
+  // 모든 연결 파일(.rels)에서 바뀐 이름으로 고치기
+  for (const r of Object.keys(zip.files).filter(n => n.endsWith('.rels'))) {
+    let t = await zip.file(r).async('text'), ch = false;
+    t = t.replace(/Target="([^"]*?)([^"/]+)"/g, (m, dir, file) => {
+      if (map[file] && /media\/$/.test(dir)) { ch = true; return `Target="${dir}${map[file]}"`; }
+      return m;
+    });
+    if (ch) zip.file(r, t);
+  }
+  return odd.length;
+}
+// 슬라이드에 배경이 없으면, 레이아웃(틀)이나 마스터의 배경(사진·색)을 슬라이드로 옮겨 적음
+// (미리보기 도구가 틀의 배경 사진을 물려받지 못해서 표지 사진 등이 빠지는 문제 해결)
+async function inheritBackgrounds(zip) {
+  const relOf = path => path.replace(/([^/]+)$/, '_rels/$1.rels');
+  const targetOf = (rels, type) => { const m = rels.match(new RegExp(`<Relationship[^>]*Type="[^"]*/${type}"[^>]*Target="([^"]+)"`)) || rels.match(new RegExp(`<Relationship[^>]*Target="([^"]+)"[^>]*Type="[^"]*/${type}"`)); return m ? m[1] : null; };
+  const resolve = (base, t) => { const parts = base.split('/').slice(0, -1); for (const seg of t.split('/')) { if (seg === '..') parts.pop(); else if (seg !== '.') parts.push(seg); } return parts.join('/'); };
+  // 틀(또는 그 틀의 마스터)에서 배경 찾기 → { bg, rels, path }
+  async function findBg(path, depth) {
+    const f = zip.file(path); if (!f) return null;
+    const xml = await f.async('text'), m = xml.match(/<p:bg>[\s\S]*?<\/p:bg>/);
+    const rf = zip.file(relOf(path)), rels = rf ? await rf.async('text') : '';
+    if (m) return { bg: m[0], rels, path };
+    if (depth > 0) { const t = targetOf(rels, 'slideMaster'); if (t) return findBg(resolve(path, t), depth - 1); }
+    return null;
+  }
+  let moved = 0;
+  for (const name of Object.keys(zip.files).filter(n => /^ppt\/slides\/slide\d+\.xml$/.test(n))) {
+    let xml = await zip.file(name).async('text');
+    if (/<p:bg>/.test(xml)) continue;                         // 자기 배경이 있으면 그대로
+    const rp = relOf(name), rf = zip.file(rp);
+    let rels = rf ? await rf.async('text') : '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>';
+    const lay = targetOf(rels, 'slideLayout'); if (!lay) continue;
+    const found = await findBg(resolve(name, lay), 1); if (!found) continue;
+    let bg = found.bg, k = 0;
+    // 배경 사진이 가리키는 그림을 슬라이드 쪽 연결로 옮겨 적기
+    bg = bg.replace(/r:embed="([^"]+)"/g, (m0, id) => {
+      const rm = found.rels.match(new RegExp(`<Relationship[^>]*Id="${id}"[^>]*>`)); if (!rm) return m0;
+      const tg = (rm[0].match(/Target="([^"]+)"/) || [])[1], ty = (rm[0].match(/Type="([^"]+)"/) || [])[1];
+      const abs = resolve(found.path, tg), rel = '../' + abs.replace(/^ppt\//, '');
+      const nid = 'rIdBgInh' + (++k);
+      rels = rels.replace('</Relationships>', `<Relationship Id="${nid}" Type="${ty}" Target="${rel}"/></Relationships>`);
+      return `r:embed="${nid}"`;
+    });
+    xml = xml.replace(/(<p:cSld[^>]*>)/, `$1${bg}`);
+    zip.file(name, xml); zip.file(rp, rels); moved++;
+  }
+  return moved;
+}
 async function fixPptx(buf) {
   try {
     const zip = await JSZip.loadAsync(buf);
@@ -1674,8 +2422,17 @@ async function fixPptx(buf) {
       if (zip.file(decodeURIComponent(part)) || zip.file(part)) return m;
       removed++; return '';                                   // 없는 부품 → 목록에서 빼기
     });
-    if (!removed) return buf;
-    zip.file('[Content_Types].xml', fixed);
+    if (removed) zip.file('[Content_Types].xml', fixed);
+    const moved = await inheritBackgrounds(zip);
+    const renamed = await renameMedia(zip);
+    const numbered = await fillSlideNumbers(zip);
+    const dashed = await fixDashes(zip);
+    const texted = await fixParagraphs(zip);
+    const charts = await chartsToImages(zip);
+    const styled = await inheritTextStyles(zip);
+    const tabled = await addTableStyle(zip);
+    const shaped = await fixShapes(zip);
+    if (!removed && !moved && !renamed && !numbered && !dashed && !texted && !charts && !styled && !tabled && !shaped) return buf;
     return await zip.generateAsync({ type: 'arraybuffer' });
   } catch (e) { return buf; }
 }
@@ -1684,11 +2441,15 @@ async function pptxToPages(file, o) {
   const box = freshStage();
   const viewer = pptxPreview.init(box, { width: 960, mode: 'list' });
   await viewer.preview(await fixPptx(await file.arrayBuffer()));   // 목록이 어긋난 파일도 읽히게 먼저 정리
+  // 배경 사진을 슬라이드 크기에 꽉 맞추기 (미리보기 도구는 원래 크기로 붙여서 일부만 보임)
+  box.querySelectorAll('.slide-background').forEach(b => { if (b.style.backgroundImage && b.style.backgroundImage !== 'none') { b.style.backgroundSize = '100% 100%'; } });
+  unclipSvgs(box);
+  if (box.querySelector('[_echarts_instance_]')) await sleep(1500);   // 미리보기 도구가 그린 그래프는 움직임이 끝난 뒤 찍기
   await document.fonts.ready; await sleep(100);
   const pages = [];
   for (const sl of box.querySelectorAll('.pptx-preview-slide-wrapper')) {
     const W = sl.offsetWidth, H = sl.offsetHeight;
-    pages.push(...await captureToPages(sl, { k: 0.75, pageW: W, pageH: H, offX: 0, padTop: 0, padBottom: 0, top: 0, bottom: H, scale: o.scale, q: o.q }));
+    pages.push(...await captureToPages(sl, { k: 0.75, pageW: W, pageH: H, offX: 0, padTop: 0, padBottom: 0, top: 0, bottom: H, scale: o.scale, q: o.q, painter: true }));
   }
   try { viewer.destroy(); } catch (e) { }
   stage.innerHTML = '';
